@@ -1,0 +1,21 @@
+.venv/
+__pycache__/
+*.pyc
+resources
+
+# Local figure/HTML generation scripts & drafts (excluded from repo)
+analyze_stage2.py
+render_portfolio_figs.py
+generate_maze_mockups.py
+plots/
+portfolio_figs/
+maze_mockups/
+*.html
+*.mdx
+concepts_guide.md
+experiment_report.md
+
+# Intermediate/smoke logs
+results/smoke_test.json
+results/stage2_results.json
+results/stage2_summary.csv

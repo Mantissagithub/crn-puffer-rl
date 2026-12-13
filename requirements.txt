@@ -1,0 +1,6 @@
+pufferlib==3.0.0
+torch
+numpy
+pandas
+matplotlib
+seaborn
