@@ -1,15 +1,14 @@
 """
-Stage 2: Shared Environmental Randomness (CRN) Credit Assignment & Sample Efficiency Harness.
+Stage 2: credit assignment and sample efficiency under shared seeds (CRN) on PufferLib Ocean envs.
 
-Strictly uses PufferLib Ocean environments.
 Compares:
-  - Algorithms: RLOO/GRPO (group-relative, critic-free) vs PPO+GAE (learned critic)
+  - Algorithms: RLOO (group-relative, critic-free) vs PPO+GAE (learned critic)
   - Sharing levels: K in {1, 2, 4, 8, 16} at fixed batch size N=32 and fixed total env steps
   - Environments: puffer_blastar (ICC=0.67), puffer_grid (ICC=0.14-0.25), puffer_breakout (ICC=0.00 control)
 
-Tracks BOTH:
-  1. Sample Efficiency: Held-out unseen-seed eval return vs total env steps + generalization gap
-  2. Credit Assignment Reliability (at checkpoints):
+Tracks:
+  1. Sample efficiency: held-out unseen-seed eval return vs total env steps + generalization gap
+  2. Credit assignment reliability (at checkpoints):
      - Policy gradient cosine similarity vs high-sample oracle gradient
      - Policy gradient SNR
      - Advantage sign-flip rate vs seed-conditioned oracle baseline
@@ -19,7 +18,6 @@ import argparse
 import json
 import os
 import time
-from dataclasses import dataclass, asdict
 import numpy as np
 import torch
 import torch.nn as nn
@@ -267,7 +265,7 @@ def compute_policy_grad_vector(policy: ActorCritic, obs_np, act_np, adv_np, devi
     adv_t = torch.from_numpy(adv_np).to(device)
     dist = policy.get_dist(obs_t)
     logp = dist.log_prob(act_t)
-    # Note: raw unnormalized advantage preserves true gradient scale for SNR comparison
+    # Raw advantages, not normalized, so gradient scale is comparable for SNR
     loss = -(logp * adv_t).mean()
     loss.backward()
     grads = [p.grad.detach().cpu().reshape(-1) for p in policy.actor.parameters() if p.grad is not None]
@@ -293,13 +291,13 @@ def evaluate_credit_assignment_probe(
 ):
     """
     Measures:
-      1. Unseen-seed evaluation return (on 32 fresh seeds, K=1)
+      1. Unseen-seed evaluation return (32 fresh seeds, K=1)
       2. Critic explained variance on unseen seeds
-      3. High-sample Oracle gradient g* (from 128 independent episodes with seed-conditioned oracle baseline)
-      4. Gradient cosine similarity & SNR across 8 finite batches of size N=32 under the method's K & algo
-      5. Advantage sign-flip rate (comparing estimated episode advantage vs oracle seed-baseline advantage)
+      3. Oracle gradient g* from 128 independent episodes (K=1 baseline)
+      4. Gradient cosine similarity and SNR across 6 batches of N=32 under the method's K and algo
+      5. Advantage sign-flip rate against a per-seed mean return estimated from 8 extra rollouts
     """
-    # 1. Unseen-seed eval (32 fresh seeds)
+    # 1. Unseen-seed eval
     eval_eps, _ = eval_pool.collect_episodes(policy, device, seed_start=probe_seed_base)
     eval_return = float(np.mean([ep["return"] for ep in eval_eps]))
     eval_std = float(np.std([ep["return"] for ep in eval_eps]))
@@ -309,8 +307,7 @@ def evaluate_credit_assignment_probe(
     eval_val_cat = np.concatenate([ep["val"] for ep in eval_eps], axis=0)
     eval_ev = explained_variance(eval_val_cat, eval_ret_cat)
 
-    # 2. High-sample oracle gradient (4 batches x 32 = 128 episodes on fresh seeds, using RLOO-K=8 seed-conditioned baseline or PPO)
-    # Use a 128-episode oracle with K=8 CRN baseline for a very low-variance ground-truth policy gradient
+    # 2. Oracle gradient: 4 batches x 32 = 128 episodes on fresh seeds
     oracle_grads = []
     for b in range(4):
         o_eps, _ = eval_pool.collect_episodes(policy, device, seed_start=probe_seed_base + 5000 + b * 64)
@@ -319,7 +316,7 @@ def evaluate_credit_assignment_probe(
     g_oracle = np.mean(oracle_grads, axis=0)
     g_oracle_norm = float(np.linalg.norm(g_oracle)) + 1e-12
 
-    # 3. Finite-batch gradient reliability under the method's actual K & algo (6 independent batches)
+    # 3. Gradient reliability over 6 batches under the method's K and algo
     cos_sims = []
     sq_errors = []
     batch_grads = []
@@ -337,26 +334,15 @@ def evaluate_credit_assignment_probe(
     mse = float(np.mean(sq_errors)) + 1e-12
     grad_snr = float((g_oracle_norm ** 2) / mse)
 
-    # 4. Sign-flip rate against seed-conditioned oracle baseline (16 rollouts per seed on 8 seeds)
-    # Measures: given a rollout on seed s, does the method's advantage have the right sign vs true (R - E[R|s])?
+    # 4. Sign-flip rate: does the method's advantage have the same sign as R - E[R | seed]?
+    # E[R | seed] is estimated with 8 extra rollouts on each of the first 8 seeds in the batch.
     sign_flips = []
-    for s_idx in range(4):
-        s_val = probe_seed_base + 50000 + s_idx * 13
-        # Estimate true E[R | seed=s_val] using 16 rollouts on that exact seed
-        # Reuse eval_pool[0] sequentially for 16 rollouts
-        # Faster: collect one batch with train_pool if K>=16, else just use a single pool pass
-        pass
-
-    # Clean, fast sign-flip calculation using 32 rollouts on 4 seeds (8 rollouts per seed via a temp K=8 view or eval_pool):
-    # We evaluate on a batch collected with train_pool: for each unique seed in the batch, we estimate E[R|s] with 8 extra rollouts
     probe_eps, _ = train_pool.collect_episodes(policy, device, seed_start=probe_seed_base + 40000)
     _, _, _, _, _, est_ep_advs = compute_advantages(probe_eps, algo, group_size)
     unique_seeds = sorted(set(ep["seed"] for ep in probe_eps))
-    # Cap at 8 unique seeds to keep probe super fast
     checked_seeds = unique_seeds[:8]
     seed_true_mean = {}
     for s_val in checked_seeds:
-        # Run 8 rollouts on s_val using first 8 envs of eval_pool
         rets = []
         with torch.no_grad():
             for r_i in range(8):
@@ -430,7 +416,6 @@ def run_single_experiment(
     t_start = time.time()
 
     while steps_done < total_steps_budget:
-        # Check probe milestone
         if next_milestone_idx < len(probe_milestones) and steps_done >= probe_milestones[next_milestone_idx] * total_steps_budget:
             probe = evaluate_credit_assignment_probe(policy, eval_pool, train_pool, algo, group_size, device)
             probe["steps"] = steps_done
@@ -491,7 +476,7 @@ def run_single_experiment(
         last_train_return = train_return
         last_train_ev = train_ev
 
-    # Final probe at 100%
+    # Final probe
     probe = evaluate_credit_assignment_probe(policy, eval_pool, train_pool, algo, group_size, device)
     probe["steps"] = steps_done
     probe["update"] = update_idx
@@ -555,11 +540,11 @@ def main():
                         f"{f['sign_flip_rate']:8.3f} | {f['gen_gap']:+7.2f} | {res['elapsed_sec']:4.1f}s",
                         flush=True,
                     )
-                    # Incremental save so progress is never lost
+                    # Save after every run
                     with open(args.out, "w") as fh:
                         json.dump(all_runs, fh, indent=2)
 
-    print(f"\nCompleted {len(all_runs)} runs! Saved to {args.out}", flush=True)
+    print(f"\nCompleted {len(all_runs)} runs. Saved to {args.out}", flush=True)
 
 
 if __name__ == "__main__":

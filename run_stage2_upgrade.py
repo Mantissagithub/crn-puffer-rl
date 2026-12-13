@@ -1,6 +1,6 @@
 """
-Upgrades Stage 2 to 5 PufferLib Ocean environments with multi-seed statistical power:
-  - Reuses existing 60 runs (blastar, grid, breakout; seeds 0, 1) from results/stage2_results.json
+Extends Stage 2 to 5 PufferLib Ocean environments with more seeds:
+  - Reuses the existing 60 runs (blastar, grid, breakout; seeds 0, 1) from results/stage2_results.json
   - Adds seeds 2, 3 for blastar, grid, breakout (4 seeds total on core 3 envs)
   - Adds seeds 0, 1, 2 for enduro (ICC=0.262) and freeway (ICC=0.033)
 Saves incrementally to results/stage2_full.json.
@@ -61,7 +61,7 @@ def main():
         with open(OUT_PATH, "w") as fh:
             json.dump(all_runs, fh, indent=2)
 
-    print(f"\nAll done! Total runs in {OUT_PATH}: {len(all_runs)} (elapsed {(time.time()-t_all)/60:.1f} min)", flush=True)
+    print(f"\nDone. Total runs in {OUT_PATH}: {len(all_runs)} (elapsed {(time.time()-t_all)/60:.1f} min)", flush=True)
 
 
 if __name__ == "__main__":

@@ -1,8 +1,8 @@
 """
-Stage 3A & 3B Deep Dive on Credit Assignment:
-  - Stage 3A: Temporal Decay of Shared Randomness (State Similarity & Return-to-Go ICC vs timestep t)
-              on puffer_blastar and puffer_grid.
-  - Stage 3B: Reset-Only CRN vs Step-Synced CRN on puffer_grid across K in {2, 4, 8} (RLOO & PPO).
+Stage 3:
+  - 3A: temporal decay of shared randomness (state similarity and return-to-go ICC vs timestep t)
+        on puffer_blastar and puffer_grid.
+  - 3B: reset-only CRN vs step-synced CRN on puffer_grid across K in {2, 4, 8} (RLOO & PPO).
 
 Generates:
   - results/stage3_results.json
@@ -20,14 +20,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 import matplotlib.pyplot as plt
 import seaborn as sns
-import pufferlib.ocean as ocean
 
 from stage2_crn_experiment import (
     ActorCritic,
     CRNPufferPool,
     compute_advantages,
     evaluate_credit_assignment_probe,
-    explained_variance,
     set_all_seeds,
 )
 
@@ -140,9 +138,9 @@ def compute_icc_1d(vals_2d: np.ndarray) -> float:
 
 def run_stage3a_temporal_decay(device: torch.device):
     """
-    Train a quick 40k-step PPO policy on blastar and grid, then measure:
-      - Normalized State Similarity (1 - within_dist / between_dist) vs timestep t
-      - Return-to-Go ICC(t) vs timestep t
+    Train a 30k-step PPO policy on blastar and grid, then measure:
+      - Normalized state similarity (1 - within_dist / between_dist) vs timestep t
+      - Return-to-go ICC(t) vs timestep t
     """
     print("\n=== STAGE 3A: Temporal Decay of Shared Randomness ===", flush=True)
     results_3a = {}
@@ -153,7 +151,7 @@ def run_stage3a_temporal_decay(device: torch.device):
         policy = ActorCritic(pool.obs_dim, pool.act_dim, hidden=128).to(device)
         opt = torch.optim.Adam(policy.parameters(), lr=3e-4, eps=1e-5)
 
-        # Quick 30k-step warmup so policy is non-trivial
+        # 30k-step warmup so the policy is not random
         steps = 0
         seed_c = 1
         while steps < 30000:
@@ -207,7 +205,7 @@ def run_stage3a_temporal_decay(device: torch.device):
         timesteps = list(range(0, max_t, 5))
         rows = []
         for t in timesteps:
-            # Only use seeds where all K rollouts are still alive (or pad with last state)
+            # Stop once fewer than 25% of rollouts are still running. Finished rollouts are zero-padded.
             alive_frac = float(alive[:, :, t].mean())
             if alive_frac < 0.25:
                 break
@@ -245,7 +243,7 @@ def run_stage3a_temporal_decay(device: torch.device):
 
 
 def run_stage3b_reset_vs_step(device: torch.device):
-    """Compare Reset-Only CRN vs Step-Synced CRN on puffer_grid across K in {2, 4, 8}."""
+    """Compare reset-only CRN vs step-synced CRN on puffer_grid across K in {2, 4, 8}."""
     print("\n=== STAGE 3B: Reset-Only vs Step-Synced CRN on puffer_grid ===", flush=True)
     print(f"{'Mode':11s} | {'Algo':4s} | {'K':>2s} | {'Seed':>4s} | {'EvalRet':>7s} | {'SNR':>6s} | {'SignFlip':>8s} | {'EvalEV':>6s} | {'Time':>5s}", flush=True)
     print("-" * 74, flush=True)
@@ -369,7 +367,7 @@ def main():
     with open("results/stage3_results.json", "w") as f:
         json.dump({"stage3a_temporal_decay": res_3a, "stage3b_reset_vs_step": rows_3b}, f, indent=2)
     make_plots(res_3a, rows_3b)
-    print("Stage 3A & 3B complete!", flush=True)
+    print("Stage 3 complete.", flush=True)
 
 
 if __name__ == "__main__":

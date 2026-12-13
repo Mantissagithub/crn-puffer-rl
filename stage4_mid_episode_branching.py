@@ -1,29 +1,20 @@
 """
-Stage 4 (Twist B): Mid-Episode Branching (VinePPO-style) vs. Episode-Start CRN vs. Independent Rollouts.
+Stage 4: mid-episode branching (as in VinePPO) vs. episode-start CRN vs. independent rollouts.
 
-Strictly uses PufferLib Ocean environments with verified bit-identical action-prefix replay:
+Uses PufferLib Ocean envs where action-prefix replay is bit-identical:
   - puffer_blastar (ICC = 0.67)
-  - puffer_trash_pickup (ICC = 0.18)
-  - puffer_grid (ICC = 0.14–0.25)
+  - puffer_freeway (ICC = 0.03)
+  - puffer_grid (ICC = 0.14 to 0.25)
 
-Part 4A — Reversing Temporal Decay:
-  Measures normalized state similarity & remaining return-to-go ICC(t) vs timestep t for:
-    - Episode-start CRN (branch at t=0)
-    - Mid-episode Branching CRN (branch at t=t_mid)
+4A, reversing temporal decay. Measures state similarity and return-to-go ICC(t) vs timestep t for:
+  - episode-start CRN (branch at t=0)
+  - mid-episode branching CRN (branch at t=t_mid)
 
-Part 4B — Late-Horizon Credit Assignment Reliability (at timesteps t >= t_mid):
-  At a trained policy checkpoint, measures late-step (t >= t_mid) Policy-Gradient Cosine Sim,
-  Policy-Gradient SNR, and Advantage Sign-Flip Rate across:
-    1. Independent rollouts (K=1)
-    2. Episode-Start CRN (K=4, t_branch=0)
-    3. Mid-Episode Branching CRN (K=4, t_branch=t_mid)
-
-Part 4C — End-to-End Training Comparison (RLOO):
-  Trains RLOO on puffer_blastar and puffer_trash_pickup (4 seeds) comparing:
-    - Independent (K=1)
-    - Episode-Start CRN (K=4, t_branch=0)
-    - Hybrid Branching CRN (50% episode-start K=4 + 50% mid-episode branch K=4 at random t_mid)
-  Strictly matched on total policy-decision steps (and also reporting total simulator steps).
+4B, late-horizon credit assignment. With a trained policy, measures policy-gradient cosine
+similarity, policy-gradient SNR and advantage sign-flip rate on steps t >= t_mid for:
+  1. independent rollouts (K=1)
+  2. episode-start CRN (K=4, t_branch=0)
+  3. mid-episode branching CRN (K=4, t_branch=t_mid)
 """
 import ctypes
 import json
@@ -61,6 +52,39 @@ def compute_icc_1d(vals_2d: np.ndarray) -> float:
     var_seed = max(0.0, (ms_between - ms_within) / K)
     tot = var_seed + ms_within
     return (var_seed / tot) if tot > 1e-12 else 0.0
+
+
+def estimate_suffix_value(env, policy, device, seed, prefix_acts, t_mid, max_t, n=8):
+    """Replay prefix_acts on seed, then roll out from t_mid n times. Returns the mean discounted suffix return."""
+    act_dtype = env.action_space.dtype
+    v_rets = []
+    for _ in range(n):
+        o, _ = env.reset(seed=seed)
+        ov = o.reshape(-1).astype(np.float32).copy()
+        dead = False
+        for t_p, a_p in enumerate(prefix_acts):
+            libc.srand(step_seed_for(seed, t_p))
+            no, _, tm, tr, _ = env.step(np.array([a_p], dtype=act_dtype))
+            if bool(tm[0]) or bool(tr[0]):
+                dead = True
+                break
+            ov = no.reshape(-1).astype(np.float32).copy()
+        if dead:
+            v_rets.append(0.0)
+            continue
+        disc_r, gpow = 0.0, 1.0
+        with torch.no_grad():
+            for t_s in range(t_mid, max_t):
+                a_t, _, _, _ = policy.act(torch.from_numpy(ov).unsqueeze(0).to(device))
+                libc.srand(step_seed_for(seed, t_s))
+                no, rw, tm, tr, _ = env.step(np.array([int(a_t.item())], dtype=act_dtype))
+                disc_r += gpow * float(rw[0])
+                gpow *= 0.99
+                if bool(tm[0]) or bool(tr[0]):
+                    break
+                ov = no.reshape(-1).astype(np.float32).copy()
+        v_rets.append(disc_r)
+    return float(np.mean(v_rets))
 
 
 def run_trunk_and_branch(
@@ -201,7 +225,7 @@ def train_warmup_policy(env_name: str, device: torch.device, max_steps: int, war
 
 
 def run_stage4a_reverse_decay(device: torch.device):
-    """Compare Temporal Decay curve for t_branch=0 vs t_branch=t_mid on blastar & grid."""
+    """Compare the temporal decay curve for t_branch=0 vs t_branch=t_mid on blastar, freeway and grid."""
     print("=== STAGE 4A: Reversing Temporal Decay via Mid-Episode Branching ===", flush=True)
     out = {}
     configs = [
@@ -265,9 +289,9 @@ def run_stage4a_reverse_decay(device: torch.device):
 
 def run_stage4b_late_credit_assignment(device: torch.device):
     """
-    Directly measure LATE-STEP (t >= t_mid) credit assignment reliability:
-      - Sign-Flip Rate of advantage at t >= t_mid against a 16-branch oracle baseline V*(s_{t_mid})
-      - Policy-Gradient Cosine Similarity & SNR on suffix (t >= t_mid) against a large-sample oracle gradient
+    Measure credit assignment reliability on late steps (t >= t_mid):
+      - Sign-flip rate of advantage at t >= t_mid against a 16-branch oracle baseline V*(s_{t_mid})
+      - Policy-gradient cosine similarity and SNR on the suffix (t >= t_mid) against a large-sample oracle gradient
     Compares:
       1. independent (K=1, batch mean baseline on suffix returns)
       2. episode_start_crn (K=4 from t=0, within-group LOO baseline on suffix returns)
@@ -347,33 +371,10 @@ def run_stage4b_late_credit_assignment(device: torch.device):
                         batch_obs.append(s["obs"])
                         batch_act.append(s["act"])
                         batch_adv.append(np.full(s["length"], adv_i, dtype=np.float32))
-                        # Sign-flip vs 8-branch oracle from THIS exact mid-episode state (check first 4 trajectories per batch)
+                        # Sign flip vs. V*(s_t_mid) from 8 replays of this prefix, on the first 4 trajectories of the first 4 batches
                         if i < 4 and b_idx < 4:
-                            # Estimate V*(s_{t_mid}) by replaying prefix_acts 8 times
-                            v_rets = []
-                            for _ in range(8):
-                                o, _ = env.reset(seed=s["seed"])
-                                ov = o.reshape(-1).astype(np.float32).copy()
-                                dead = False
-                                for t_p, a_p in enumerate(s["prefix_acts"]):
-                                    libc.srand(step_seed_for(s["seed"], t_p))
-                                    no, _, tm, tr, _ = env.step(np.array([a_p], dtype=env.action_space.dtype))
-                                    if bool(tm[0]) or bool(tr[0]):
-                                        dead = True; break
-                                    ov = no.reshape(-1).astype(np.float32).copy()
-                                if dead:
-                                    v_rets.append(0.0); continue
-                                disc_r, gpow = 0.0, 1.0
-                                with torch.no_grad():
-                                    for t_s in range(t_mid, max_t):
-                                        a_t, _, _, _ = policy.act(torch.from_numpy(ov).unsqueeze(0).to(device))
-                                        libc.srand(step_seed_for(s["seed"], t_s))
-                                        no, rw, tm, tr, _ = env.step(np.array([int(a_t.item())], dtype=env.action_space.dtype))
-                                        disc_r += gpow * float(rw[0]); gpow *= 0.99
-                                        if bool(tm[0]) or bool(tr[0]): break
-                                        ov = no.reshape(-1).astype(np.float32).copy()
-                                v_rets.append(disc_r)
-                            true_adv = s["suffix_return"] - float(np.mean(v_rets))
+                            v_star = estimate_suffix_value(env, policy, device, s["seed"], s["prefix_acts"], t_mid, max_t)
+                            true_adv = s["suffix_return"] - v_star
                             if abs(true_adv) > 1e-6 and abs(adv_i) > 1e-6:
                                 sf_list.append(1.0 if true_adv * adv_i < 0 else 0.0)
 
@@ -402,38 +403,16 @@ def run_stage4b_late_credit_assignment(device: torch.device):
                             batch_act.append(s["act"])
                             batch_adv.append(np.full(s["length"], adv_i, dtype=np.float32))
                             if g_i < 2 and i < 2 and b_idx < 4:
-                                v_rets = []
-                                for _ in range(8):
-                                    o, _ = env.reset(seed=seed)
-                                    ov = o.reshape(-1).astype(np.float32).copy()
-                                    dead = False
-                                    for t_p, a_p in enumerate(s["prefix_acts"]):
-                                        libc.srand(step_seed_for(seed, t_p))
-                                        no, _, tm, tr, _ = env.step(np.array([a_p], dtype=env.action_space.dtype))
-                                        if bool(tm[0]) or bool(tr[0]):
-                                            dead = True; break
-                                        ov = no.reshape(-1).astype(np.float32).copy()
-                                    if dead:
-                                        v_rets.append(0.0); continue
-                                    disc_r, gpow = 0.0, 1.0
-                                    with torch.no_grad():
-                                        for t_s in range(t_mid, max_t):
-                                            a_t, _, _, _ = policy.act(torch.from_numpy(ov).unsqueeze(0).to(device))
-                                            libc.srand(step_seed_for(seed, t_s))
-                                            no, rw, tm, tr, _ = env.step(np.array([int(a_t.item())], dtype=env.action_space.dtype))
-                                            disc_r += gpow * float(rw[0]); gpow *= 0.99
-                                            if bool(tm[0]) or bool(tr[0]): break
-                                            ov = no.reshape(-1).astype(np.float32).copy()
-                                    v_rets.append(disc_r)
-                                true_adv = s["suffix_return"] - float(np.mean(v_rets))
+                                v_star = estimate_suffix_value(env, policy, device, seed, s["prefix_acts"], t_mid, max_t)
+                                true_adv = s["suffix_return"] - v_star
                                 if abs(true_adv) > 1e-6 and abs(adv_i) > 1e-6:
                                     sf_list.append(1.0 if true_adv * adv_i < 0 else 0.0)
 
                 elif method == "mid_branch_crn_K4":
-                    # 4 trunks x K=4 branched RIGHT AT t_mid!
+                    # 4 trunks, each branched K=4 at t_mid
                     for g_i in range(4):
                         seed = base_seed + g_i
-                        # Collect 12 branches from same s_{t_mid}: first 4 are the method's K=4, remaining 8 give exact V*(s_{t_mid})!
+                        # 12 branches from the same s_t_mid: the first 4 are the method's group, the other 8 estimate V*(s_t_mid)
                         all_brs, _ = run_trunk_and_branch(env, policy, device, seed, t_mid, 12, max_t)
                         brs = [b for b in all_brs[:4] if b["length"] > 0]
                         oracle_brs = [b for b in all_brs[4:] if b["length"] > 0]
@@ -492,7 +471,7 @@ def main():
     }
     with open("results/stage4_branching.json", "w") as f:
         json.dump(out, f, indent=2)
-    print(f"\nStage 4 (Twist B) complete in {out['elapsed_sec']}s! Saved to results/stage4_branching.json", flush=True)
+    print(f"\nStage 4 complete in {out['elapsed_sec']}s. Saved to results/stage4_branching.json", flush=True)
 
 
 if __name__ == "__main__":
